@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""emacs-agent: let coding agents open files and docs in the user's Emacs.
+
+Usage:
+  emacs-agent mcp                          # stdio MCP server (Claude Code, Codex)
+  emacs-agent open PATH [--line N] [--reason TEXT] [--focus]
+  emacs-agent show TITLE < doc.md  [--format markdown|org|text] [--reason TEXT]
+  emacs-agent diff PATH < proposed [--reason TEXT]
+  emacs-agent url URL [--reason TEXT]
+  emacs-agent review PATH [--reason TEXT]
+  emacs-agent context
+  emacs-agent notify MESSAGE
+
+Every call becomes one JSON string passed to `agent-bridge-dispatch' through
+`emacsclient --eval'.  No agent-supplied Lisp is evaluated.  When Emacs is not
+reachable, requests are appended to ~/.local/state/agent-bridge/pending.jsonl
+and replayed when the inbox opens.  Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+VERSION = "0.1.0"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "agent-bridge"
+QUEUEABLE = {"open", "show", "diff", "url", "review", "notify"}
+
+
+def emacsclient() -> str:
+    for candidate in (os.environ.get("EMACSCLIENT"), shutil.which("emacsclient"),
+                      "/opt/homebrew/bin/emacsclient", "/usr/local/bin/emacsclient"):
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    raise RuntimeError("emacsclient not found; set EMACSCLIENT")
+
+
+def socket_path() -> str | None:
+    """Find the Emacs server socket even when TMPDIR differs (GUI-launched agents)."""
+    if os.environ.get("EMACS_SOCKET_NAME"):
+        return os.environ["EMACS_SOCKET_NAME"]
+    uid = os.getuid()
+    candidates = [Path(os.environ.get("TMPDIR", "/tmp")) / f"emacs{uid}" / "server"]
+    candidates += [Path(p) for p in glob.glob(f"/var/folders/*/*/T/emacs{uid}/server")]
+    candidates.append(Path(f"/tmp/emacs{uid}/server"))
+    for candidate in candidates:
+        if candidate.is_socket():
+            return str(candidate)
+    return None
+
+
+def elisp_string(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def dispatch(payload: dict) -> dict:
+    payload.setdefault("cwd", os.getcwd())
+    payload.setdefault("agent", os.environ.get("EMACS_AGENT_NAME", "agent"))
+    data = json.dumps(payload, ensure_ascii=False)
+    command = [emacsclient()]
+    sock = socket_path()
+    if sock:
+        command += ["--socket-name", sock]
+    command += ["--eval", f"(if (require 'agent-bridge nil t) (agent-bridge-dispatch {elisp_string(data)}) \"agent-bridge-missing\")"]
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return queue(payload, f"emacsclient failed: {exc}")
+    if proc.returncode != 0:
+        return queue(payload, (proc.stderr or proc.stdout).strip() or "Emacs is not running")
+    raw = proc.stdout.strip()
+    try:
+        reply = json.loads(json.loads(raw))  # emacsclient prints an elisp string literal
+    except (json.JSONDecodeError, TypeError):
+        if "agent-bridge-missing" in raw:
+            return {"ok": False, "error": "agent-bridge is not loaded in Emacs (add ~/src/tools/agent-bridge to load-path)"}
+        return {"ok": False, "error": f"unexpected reply: {raw[:300]}"}
+    return reply
+
+
+def queue(payload: dict, reason: str) -> dict:
+    if payload.get("action") not in QUEUEABLE:
+        return {"ok": False, "error": f"Emacs unreachable ({reason})"}
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / "pending.jsonl", "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    return {"ok": True, "result": f"Emacs unreachable ({reason}); queued for the user's agent inbox."}
+
+
+# ---------------------------------------------------------------- MCP server
+
+REASON = {"type": "string", "description": "One sentence telling the user why they should look at this."}
+FOCUS = {"type": "boolean", "description": "Select the window. Only when the user asked to see it now."}
+
+TOOLS = [
+    {
+        "name": "emacs_open_file",
+        "description": ("Open a file in the user's running Emacs (side window, focus stays put) and "
+                        "add it to their agent inbox. Use when you want the user to read or edit a "
+                        "specific file or line. Relative paths resolve against your working directory."),
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string"}, "line": {"type": "integer", "minimum": 1},
+            "column": {"type": "integer", "minimum": 1}, "reason": REASON, "focus": FOCUS},
+            "required": ["path"]},
+        "action": "open",
+    },
+    {
+        "name": "emacs_show_document",
+        "description": ("Show text you wrote (Markdown by default) in a read-only Emacs buffer, e.g. a "
+                        "summary, checklist, or instructions the user should read. Not for files that "
+                        "already exist on disk; use emacs_open_file for those."),
+        "inputSchema": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "Short buffer title."},
+            "content": {"type": "string"},
+            "format": {"type": "string", "enum": ["markdown", "org", "text"]},
+            "reason": REASON, "focus": FOCUS},
+            "required": ["title", "content"]},
+        "action": "show",
+    },
+    {
+        "name": "emacs_show_diff",
+        "description": ("Show the user a diff between an existing file and content you propose, without "
+                        "changing the file. Use to ask for approval before an edit."),
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string"}, "content": {"type": "string", "description": "Full proposed file text."},
+            "reason": REASON, "focus": FOCUS},
+            "required": ["path", "content"]},
+        "action": "diff",
+    },
+    {
+        "name": "emacs_open_url",
+        "description": "Open an http(s) URL (docs, issue, PR) for the user.",
+        "inputSchema": {"type": "object", "properties": {
+            "url": {"type": "string"}, "reason": REASON}, "required": ["url"]},
+        "action": "url",
+    },
+    {
+        "name": "emacs_request_review",
+        "description": ("Ask the user to review a planning document you wrote. It appears in their agent "
+                        "inbox and opens in plan-review, where they add notes and a verdict."),
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string"}, "reason": REASON, "focus": FOCUS}, "required": ["path"]},
+        "action": "review",
+    },
+    {
+        "name": "emacs_get_context",
+        "description": ("Return what the user is looking at in Emacs: current buffer, file, line, "
+                        "selected text, and visible files. Use when the user says 'this', 'here', or "
+                        "'what I have selected'."),
+        "inputSchema": {"type": "object", "properties": {}},
+        "action": "context",
+    },
+    {
+        "name": "emacs_notify",
+        "description": "Leave a short message in the user's Emacs agent inbox (e.g. 'build finished').",
+        "inputSchema": {"type": "object", "properties": {"message": {"type": "string"}},
+                        "required": ["message"]},
+        "action": "notify",
+    },
+]
+
+
+def serve() -> None:
+    agent = os.environ.get("EMACS_AGENT_NAME")
+    by_name = {tool["name"]: tool for tool in TOOLS}
+
+    def send(message: dict) -> None:
+        sys.stdout.write(json.dumps(message) + "\n")
+        sys.stdout.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            request = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        method, rid = request.get("method"), request.get("id")
+        params = request.get("params") or {}
+        if method == "initialize":
+            client = (params.get("clientInfo") or {}).get("name")
+            agent = agent or client or "agent"
+            send({"jsonrpc": "2.0", "id": rid, "result": {
+                "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "emacs", "version": VERSION}}})
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": rid, "result": {"tools": [
+                {k: v for k, v in tool.items() if k != "action"} for tool in TOOLS]}})
+        elif method == "tools/call":
+            tool = by_name.get(params.get("name"))
+            if tool is None:
+                send({"jsonrpc": "2.0", "id": rid,
+                      "error": {"code": -32602, "message": f"unknown tool {params.get('name')}"}})
+                continue
+            payload = dict(params.get("arguments") or {})
+            payload.update(action=tool["action"], agent=agent or "agent")
+            reply = dispatch(payload)
+            result = reply.get("result") if reply.get("ok") else reply.get("error")
+            text = result if isinstance(result, str) else json.dumps(result, indent=2)
+            send({"jsonrpc": "2.0", "id": rid, "result": {
+                "content": [{"type": "text", "text": text}], "isError": not reply.get("ok")}})
+        elif method == "ping":
+            send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        elif rid is not None:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}})
+
+
+# ---------------------------------------------------------------- CLI
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="emacs-agent", description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("mcp")
+    for name in ("open", "diff", "review"):
+        p = sub.add_parser(name)
+        p.add_argument("path")
+        if name == "open":
+            p.add_argument("--line", type=int)
+    p = sub.add_parser("show")
+    p.add_argument("title")
+    p.add_argument("--format", default="markdown")
+    p = sub.add_parser("url")
+    p.add_argument("url")
+    sub.add_parser("context")
+    p = sub.add_parser("notify")
+    p.add_argument("message")
+    for p in sub.choices.values():
+        if p.prog.split()[-1] not in ("mcp", "context", "notify"):
+            p.add_argument("--reason")
+            p.add_argument("--focus", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.command == "mcp":
+        serve()
+        return 0
+    payload = {k: v for k, v in vars(args).items() if v not in (None, False) and k != "command"}
+    payload["action"] = args.command
+    if args.command in ("show", "diff"):
+        payload["content"] = sys.stdin.read()
+    if "path" in payload:
+        payload["path"] = os.path.abspath(payload["path"])
+    reply = dispatch(payload)
+    result = reply.get("result") if reply.get("ok") else reply.get("error")
+    print(result if isinstance(result, str) else json.dumps(result, indent=2))
+    return 0 if reply.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
